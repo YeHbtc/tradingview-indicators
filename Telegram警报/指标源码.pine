@@ -10,6 +10,10 @@ volumeMultiple = input.float(3, "成交量倍数", minval=0.1, step=0.1, group="
 turnoverLimit = input.float(1, "24h成交额大于（亿USDT）", minval=0, step=0.1, group="触发条件", display=display.none)
 floorEnabled = input.bool(false, "最低振幅", inline="floor", group="触发条件", display=display.none)
 rangeFloor = input.float(0.5, "%", minval=0, step=0.1, inline="floor", group="触发条件", display=display.none)
+chatInput = input.string("", "Telegram聊天ID", tooltip="填写目标聊天ID或频道用户名。留空暂停发送；Bot Token只填在警报的Webhook URL。", group="推送", display=display.none)
+chatId = str.trim(chatInput)
+chatReady = str.length(chatId) > 0
+
 timing = input.string("即时", "触发方式", options=["即时", "收盘确认"], group="推送", display=display.none)
 quietMinutes = input.int(0, "冷却分钟（0关闭）", minval=0, group="推送", display=display.none)
 showMove = input.bool(true, "当前涨跌幅", group="图形", display=display.none)
@@ -42,14 +46,43 @@ bool unitsOK = syminfo.volumetype == "base" or syminfo.volumetype == "quote"
 bool dataOK = dayReady and not na(rangeFactor) and not na(volumeFactor) and not na(dayPct) and not na(dayAmount)
 bool qualifies = chartOK and marketOK and unitsOK and dataOK and rangeFactor > rangeMultiple and volumeFactor > volumeMultiple and dayAmount > turnoverLimit * 100000000 and (not floorEnabled or rangePct >= rangeFloor)
 
+// HTML文本与JSON字符串分别转义；先转义数据，再组合HTML，最后封装JSON。
+htmlEscape(string value) =>
+    str.replace_all(str.replace_all(str.replace_all(value, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+
+jsonEscape(string value) =>
+    string result = str.replace_all(value, "\\", "\\\\")
+    result := str.replace_all(result, "\"", "\\\"")
+    result := str.replace_all(result, "\n", "\\n")
+    result := str.replace_all(result, "\r", "\\r")
+    str.replace_all(result, "\t", "\\t")
+
+numberText(float value) =>
+    // 先四舍五入以消除-0；最多两位小数，去掉末尾零。
+    float rounded = math.round(value, 2)
+    str.tostring(rounded == 0 ? 0 : rounded, "0.##")
+
+telegramPayload(string recipient, string market, string priceText, float movement, float amplitude, float rangeX, float volumeX, float dailyMove, float amount, int stamp) =>
+    string direction = movement > 0 ? "🟢" : movement < 0 ? "🔴" : "⚪"
+    string body = direction + "<code>" + htmlEscape(market) + "</code>丨<b>" + numberText(movement) + "%</b>丨<b>" + htmlEscape(priceText) + "</b>"
+    body += "\n振幅：" + numberText(amplitude) + "%丨" + numberText(rangeX) + "倍"
+    body += "\n成交量倍数：" + numberText(volumeX) + "倍"
+    body += "\n24h涨跌幅：<b>" + numberText(dailyMove) + "%</b>"
+    body += "\n24h成交额：<b>" + numberText(amount / 100000000) + "亿</b> USDT"
+    body += "\n\n触发时间：" + str.format_time(stamp, "yyyy/MM/dd HH:mm:ss", "GMT+8") + "（UTC+8）"
+    "{\"chat_id\":\"" + jsonEscape(recipient) + "\",\"parse_mode\":\"HTML\",\"text\":\"" + jsonEscape(body) + "\"}"
+
 // 同K线锁存与冷却均跨实时更新保留，历史计算不消耗实时冷却。
 varip bool firedThisBar = false
 varip int previousFire = na
 if barstate.isnew
     firedThisBar := false
 bool cooling = not na(previousFire) and timenow - previousFire < quietMinutes * 60000
-bool fire = barstate.isrealtime and qualifies and not firedThisBar and not cooling and (timing == "即时" or barstate.isconfirmed)
+bool fire = barstate.isrealtime and qualifies and chatReady and not firedThisBar and not cooling and (timing == "即时" or barstate.isconfirmed)
 if fire
+    string exchangeName = syminfo.prefix == "BINANCE" ? "Binance" : syminfo.prefix
+    string payload = telegramPayload(chatId, exchangeName + ":" + syminfo.ticker, str.tostring(close, format.mintick), movePct, rangePct, rangeFactor, volumeFactor, dayPct, dayAmount, timenow)
+    alert(payload, alert.freq_once_per_bar)
     firedThisBar := true
     previousFire := timenow
 
@@ -57,17 +90,9 @@ plot(rangePct, "振幅", color.red, linewidth=2, format=format.percent, display=
 plot(meanRange, "平均振幅", color.blue, format=format.percent, display=display.pane)
 plot(showMove ? movePct : na, "当前涨跌幅曲线", color.green, format=format.percent, display=display.pane)
 plot(showDay ? dayPct : na, "24h涨跌幅曲线", color.yellow, format=format.percent, display=display.pane)
-plot(math.round(movePct, 2), "消息涨跌幅", display=display.none)
-plot(math.round(dayPct, 2), "消息24h涨跌幅", display=display.none)
-plot(math.round(rangePct, 2), "消息振幅", display=display.none)
-plot(math.round(meanRange, 2), "消息平均振幅", display=display.none)
-plot(math.round(rangeFactor, 2), "消息振幅倍数", display=display.none)
-plot(math.round(volumeFactor, 2), "消息成交量倍数", display=display.none)
-plot(math.round(dayAmount / 100000000, 2), "消息成交额亿", display=display.none)
 bgcolor((barstate.isrealtime ? firedThisBar : qualifies) ? color.new(#3d85c6, 70) : na, title="条件满足")
-alertcondition(fire, "波动警报", "5分钟放量波动：{{exchange}}:{{ticker}}，价格{{close}}")
 
 var table notice = table.new(position.top_right, 1, 1)
 if barstate.islast
-    string message = not chartOK ? "暂停：请使用标准5分钟K线" : not marketOK ? "暂停：仅支持USDT加密交易对" : not unitsOK ? "暂停：成交量单位未知" : not dayReady ? "暂停：一分钟历史不足24小时或有缺失" : not dataOK ? "暂停：均值不足或数据无效" : "5分钟 · " + timing + " · 已就绪"
-    table.cell(notice, 0, 0, message, text_color=chartOK and marketOK and unitsOK and dataOK ? color.lime : color.orange, text_size=size.small)
+    string message = not chartOK ? "暂停：请使用标准5分钟K线" : not marketOK ? "暂停：仅支持USDT加密交易对" : not unitsOK ? "暂停：成交量单位未知" : not dayReady ? "暂停：一分钟历史不足24小时或有缺失" : not dataOK ? "暂停：均值不足或数据无效" : not chatReady ? "暂停发送：请填写Telegram聊天ID" : "5分钟 · " + timing + " · 已就绪"
+    table.cell(notice, 0, 0, message, text_color=chartOK and marketOK and unitsOK and dataOK and chatReady ? color.lime : color.orange, text_size=size.small)
